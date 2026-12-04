@@ -143,7 +143,7 @@ docker run -d -p 8080:80 -p 8443:443 -p 8443:443/udp \
     ubuntu:noble \
         sleep infinity
 docker exec -it -w /data nginx-quic-testing apt update -y -qq
-docker exec -it -w /data nginx-quic-testing apt install -qq -y make curl ca-certificates --no-install-recommends
+docker exec -it -w /data nginx-quic-testing apt install -qq -y make --no-install-recommends
 
 docker exec -i -w /data nginx-quic-testing make prepare # once
 docker exec -i -w /data nginx-quic-testing sh test.sh

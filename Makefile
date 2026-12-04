@@ -17,8 +17,8 @@ NGHTTP3_VER := 1.19.0
 NGTCP2_VER  := 1.26.0
 CURL_VER    := 8.23.0
 
-APT_PKGS := build-essential libssl-dev libpcre2-dev zlib1g-dev \
-            pkg-config ca-certificates libpsl-dev
+APT_PKGS := build-essential curl ca-certificates libssl-dev libpcre2-dev \
+            zlib1g-dev pkg-config ca-certificates libpsl-dev valgrind
 
 .PHONY: prepare deps nginx curl quictls nghttp3 ngtcp2 curl-build build test e2e
 

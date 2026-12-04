@@ -13,7 +13,7 @@ docker run -d -p 8080:80 -p 8443:443 -p 8443:443/udp \
     ubuntu:noble \
         sleep infinity
 docker exec -i -w /data nginx-quic-testing apt update -y -qq
-docker exec -i -w /data nginx-quic-testing apt install -qq -y make curl ca-certificates --no-install-recommends
+docker exec -i -w /data nginx-quic-testing apt install -qq -y make --no-install-recommends
 ```
 
 ## Quickstart
@@ -50,10 +50,15 @@ tests/e2e/env.sh                shared helpers: nginx start/stop, health check, 
 tests/e2e/01-sni-routing.sh     routing by SNI, by absence of SNI
 tests/e2e/02-log-variables.sh   the $quic_preread_* variables in the access log
 tests/e2e/03-raw-datagrams.sh   garbage and unknown-version datagrams
+tests/e2e/05-concurrency.sh     200 sessions/s for 30 s, all must be handled
+tests/e2e/06-memory.sh          memory counters + a valgrind leak check
+tests/e2e/memory-leak.conf      the minimal topology for the valgrind part
+tests/e2e/valgrind.supp          a suppression for a known stock-nginx leak
 tests/units/units.c             the unit test binary (one C file)
 tests/units/stub/               stub ngx_config.h / ngx_core.h / ngx_stream.h
 tests/units/fixtures/           committed QUIC Initial datagrams (see below)
 tests/tools/capture.c           a UDP capture tool for regenerating the fixtures
+tests/tools/udp_load.c          a UDP load generator (fixed rate, one port per datagram)
 ```
 
 ## The unit layer (`make test`)
@@ -134,6 +139,30 @@ Things worth knowing when writing a new case:
   into `tests/e2e/certs/`; the runtime state (logs, pid) lives in
   `tests/e2e/_work/`. Both directories are gitignored.
 
+## The load and memory tests (05–06)
+
+- **05** pushes 200 datagrams/s for 30 s with
+  `tests/tools/udp_load.c`: every datagram is sent from its own
+  socket, so each becomes a separate stream session (datagrams from
+  one source port would land in the existing session of that port).
+  The sockets stay open until the end, so no source port is recycled
+  while its session is alive.  All 6000 sessions must appear in the
+  access log with their SNI; the load chain ends in a UDP `return`
+  sink (port 19999), so the storm does not bury a real HTTP/3
+  backend under dead handshakes.
+- **06** checks memory in two parts.  The counter part is the
+  specified procedure: warm-up, baseline worker RSS, 200/s for 30 s,
+  30 s of rest, compare.  The tolerance is deliberately generous
+  (8 MB): glibc keeps freed arena pages, and a measurement on the
+  control server of the test conf (the same proxy chain with
+  `quic_preread` off) retains up to ~5 MB after an identical load —
+  so RSS can only bound gross leaks here.  The definitive part is a
+  short load under valgrind: every process must report
+  `definitely lost: 0 bytes`, which catches a per-connection leak at
+  byte resolution (the worker makes ~350k allocations during the
+  check).  `valgrind.supp` silences a known one-time 8-byte leak of
+  stock nginx (`ngx_set_environment` at worker init).
+
 ## `make prepare`
 
 Once per container. Installs the apt packages and builds two things
@@ -163,6 +192,3 @@ github.com, curl.se).
   order — `test.sh` picks it up automatically.
 - unit: a function in `tests/units/units.c` called from `main()`, with
   the fixture (if any) added to `tests/units/fixtures/`.
-
-The test plan of record for the current suite is `_UNITS.md` in the
-repository root.
