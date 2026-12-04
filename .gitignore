@@ -1,0 +1,10 @@
+# build artifacts
+build/
+objs/
+*.o
+*.so
+*.smod
+
+# tests
+tests/_work/
+tests/_wheels/
