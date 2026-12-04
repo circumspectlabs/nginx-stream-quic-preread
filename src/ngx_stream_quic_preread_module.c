@@ -12,10 +12,11 @@
  * connection ID (RFC 9001, section 5) and extracts the TLS ClientHello
  * carried in CRYPTO frames, making the SNI, ALPN, the QUIC version and
  * both connection IDs available as stream variables before the datagram
- * is passed to the upstream, unmodified.  If the ClientHello does not
- * fit into the first datagram, its reassembly continues on the following
- * datagrams until preread_timeout.  The QUIC connection itself is never
- * terminated, similar to how ssl_preread never terminates TLS.
+ * is passed to the upstream, unmodified.  The ClientHello is reassembled
+ * from CRYPTO frames that may arrive fragmented and out of stream order,
+ * across several datagrams, until preread_timeout.  The QUIC connection
+ * itself is never terminated, similar to how ssl_preread never
+ * terminates TLS.
  */
 
 #include <ngx_config.h>
@@ -105,16 +106,19 @@ typedef struct {
 
 	/*
 	 * ClientHello reassembly: a large ClientHello does not fit into
-	 * a single datagram, so its beginning is collected here while the
-	 * session waits (ctx->waiting) for the Initial packets of the
-	 * following datagrams.  hello_parsed is how much of it has
-	 * already been fed to the parser.  parsed is the offset of the
-	 * next datagram peeked into the preread buffer: the machinery
-	 * resets the buffer after every peek.
+	 * a single datagram, and clients may also fragment its CRYPTO
+	 * stream into frames sent in an arbitrary order, so the bytes
+	 * are placed by their stream offset into hello[], tracked by the
+	 * coverage bitmap in map[], and hello_len is the contiguous
+	 * prefix received so far, of which hello_parsed has already been
+	 * fed to the parser.  The session waits (ctx->waiting) for the
+	 * Initial packets of the following datagrams.  parsed is the
+	 * offset of the next datagram peeked into the preread buffer:
+	 * the machinery resets the buffer after every peek.
 	 */
 	u_char *hello;
+	u_char *map;
 	size_t hello_len;
-	size_t hello_size;
 	size_t hello_parsed;
 	size_t parsed;
 	ngx_uint_t waiting : 1;
@@ -141,8 +145,8 @@ static ngx_int_t ngx_stream_quic_preread_grow_buffer(
 	ngx_stream_session_t *s);
 static ngx_int_t ngx_stream_quic_preread_process(
 	ngx_stream_quic_preread_ctx_t *ctx, u_char *start, u_char *pos, u_char *end);
-static ngx_int_t ngx_stream_quic_preread_append_hello(
-	ngx_stream_quic_preread_ctx_t *ctx, u_char *data, size_t len);
+static ngx_int_t ngx_stream_quic_preread_add_chunk(
+	ngx_stream_quic_preread_ctx_t *ctx, uint64_t off, u_char *data, size_t len);
 static u_char *ngx_stream_quic_preread_read_varint(u_char *pos, u_char *end, uint64_t *out);
 static ngx_int_t ngx_stream_quic_preread_derive_keys(
 	ngx_stream_quic_preread_ctx_t *ctx);
@@ -651,8 +655,8 @@ ngx_stream_quic_preread_process(ngx_stream_quic_preread_ctx_t *ctx,
 	}
 
 	/*
-	 * Walk frames and collect the CRYPTO stream from offset 0, which
-	 * contains the TLS ClientHello.  Only PADDING, PING and CRYPTO
+	 * Walk frames and collect the CRYPTO stream, which contains the
+	 * TLS ClientHello from offset 0.  Only PADDING, PING and CRYPTO
 	 * frames are walked: other frame types cannot be skipped safely
 	 * without their length tables.
 	 */
@@ -689,18 +693,15 @@ ngx_stream_quic_preread_process(ngx_stream_quic_preread_ctx_t *ctx,
 			break;
 		}
 
-		if (varint < (uint64_t)ctx->hello_len) {
-			/* a retransmission of what has been collected already */
-			p += fr_len;
-			continue;
-		}
+		/*
+		 * The frame carries a chunk of the crypto stream at an
+		 * arbitrary offset: clients may fragment the ClientHello and
+		 * send the frames out of stream order within one packet.
+		 * Chunks are placed by their offset, so retransmissions and
+		 * overlaps are naturally idempotent.
+		 */
 
-		if (varint != (uint64_t)ctx->hello_len) {
-			/* a gap in the crypto stream */
-			break;
-		}
-
-		rc = ngx_stream_quic_preread_append_hello (ctx, p, (size_t)fr_len);
+		rc = ngx_stream_quic_preread_add_chunk (ctx, varint, p, (size_t)fr_len);
 
 		if (rc == NGX_ERROR) {
 			return NGX_ERROR;
@@ -742,39 +743,46 @@ ngx_stream_quic_preread_process(ngx_stream_quic_preread_ctx_t *ctx,
 }
 
 static ngx_int_t
-ngx_stream_quic_preread_append_hello(ngx_stream_quic_preread_ctx_t *ctx,
+ngx_stream_quic_preread_add_chunk(ngx_stream_quic_preread_ctx_t *ctx,
+	uint64_t off,
 	u_char *data,
 	size_t len) {
-	u_char *hello;
-	size_t size;
+	size_t i, n;
 
-	if (len > QP_HELLO_MAX - ctx->hello_len) {
+	/*
+	 * Place the chunk at its stream offset and advance hello_len, the
+	 * contiguous prefix of the reassembled ClientHello.  The buffer
+	 * and its coverage bitmap are allocated once, on the first chunk.
+	 */
+
+	if (off > QP_HELLO_MAX || len > QP_HELLO_MAX - (size_t)off) {
 		return NGX_DECLINED;
 	}
 
-	if (ctx->hello_len + len > ctx->hello_size) {
-
-		size = ctx->hello_size? ctx->hello_size * 2: 4096;
-
-		if (size < ctx->hello_len + len) {
-			size = ctx->hello_len + len;
-		}
-
-		hello = ngx_pnalloc (ctx->pool, size);
-		if (hello == NULL) {
+	if (ctx->hello == NULL) {
+		ctx->hello = ngx_pnalloc (ctx->pool,
+			QP_HELLO_MAX + QP_HELLO_MAX / 8);
+		if (ctx->hello == NULL) {
 			return NGX_ERROR;
 		}
 
-		if (ctx->hello_len) {
-			ngx_memcpy (hello, ctx->hello, ctx->hello_len);
-		}
-
-		ctx->hello = hello;
-		ctx->hello_size = size;
+		ctx->map = ctx->hello + QP_HELLO_MAX;
+		ngx_memset (ctx->map, 0, QP_HELLO_MAX / 8);
 	}
 
-	ngx_memcpy (ctx->hello + ctx->hello_len, data, len);
-	ctx->hello_len += len;
+	ngx_memcpy (ctx->hello + off, data, len);
+
+	for (i = 0; i < len; i++) {
+		ctx->map[(off + i) >> 3] |= (u_char) (1 << ((off + i) & 7));
+	}
+
+	n = ctx->hello_len;
+
+	while (n < QP_HELLO_MAX && (ctx->map[n >> 3] & (1 << (n & 7)))) {
+		n++;
+	}
+
+	ctx->hello_len = n;
 
 	return NGX_OK;
 }

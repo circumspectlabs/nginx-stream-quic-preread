@@ -108,14 +108,18 @@ OpenSSL 3.0).
 Static:
 
 ```sh
-./configure --with-stream --add-module=/path/to/nginx-stream-quic-preread
-make && make install
+./configure \
+    --with-stream \
+    --add-module=/path/to/nginx-stream-quic-preread
+make
+make install
 ```
 
 Dynamic:
 
 ```sh
-./configure --with-stream \
+./configure \
+    --with-stream \
     --add-dynamic-module=/path/to/nginx-stream-quic-preread
 make modules
 ```
@@ -126,35 +130,28 @@ load_module /path/to/objs/ngx_stream_quic_preread_module.so;
 
 ## Testing
 
-The end-to-end suite runs against a real HTTP/3 topology inside a
-Linux container: a stream server with `quic_preread on` proxies by SNI
-to three HTTP/3 backends, and an HTTP/3 client (aioquic) checks the
-routing, the variables, concurrency and the error paths.
+The test suite runs inside a Linux container: unit tests over the
+parsing and crypto core as a plain C binary, and end-to-end tests
+with `curl --http3-only` against a real HTTP/3 topology. One command
+does everything: build the shared module, boot and unboot nginx with
+it, run the units, run the e2e scenarios.
 
 ```sh
-docker run -d --name nginx-quic-testing \
-    -v /path/to/nginx-stream-quic-preread:/data \
-    ubuntu:noble sleep infinity
+docker run -d -p 8080:80 -p 8443:443 -p 8443:443/udp \
+    --name nginx-quic-testing \
+    -v $(pwd):/data \
+    ubuntu:noble \
+        sleep infinity
+docker exec -it -w /data nginx-quic-testing apt update -y -qq
+docker exec -it -w /data nginx-quic-testing apt install -qq -y make curl ca-certificates --no-install-recommends
 
-docker exec nginx-quic-testing sh /data/tests/run.sh
+docker exec -i -w /data nginx-quic-testing make prepare # once
+docker exec -i -w /data nginx-quic-testing sh test.sh
 ```
 
-Inside the container the script builds nginx from `/root/src/nginx`
-(configured with `--add-module=/data`), generates certificates and
-runs the suite. The wheels for aioquic are expected in
-`tests/_wheels/` if the container has no access to PyPI; a client
-working from the host can populate it with:
-
-```sh
-python3 -m pip download --dest tests/_wheels \
-    --platform manylinux2014_aarch64 --python-version 3.12 \
-    --only-binary=:all: aioquic
-```
-
-`tests/quic_sniff.py` (a UDP sniffer proxy that saves the first
-datagram of every client) and `tests/quic_decode.py` (an independent
-decoder of a captured Initial datagram, printing the ClientHello
-structure) are kept as development aids for debugging the parser.
+Everything about testing — the layout, the fixtures, how to add a
+case, the HTTP/3 curl build — is documented in
+[tests/README.md](tests/README.md).
 
 ## Notes and limitations
 
@@ -179,7 +176,3 @@ structure) are kept as development aids for debugging the parser.
   protection is derived from public constants and the on-path visible
   connection ID, so decrypting Initial packets exposes nothing that is
   not already known to an on-path observer.
-
-## License
-
-BSD 2-Clause, see [LICENSE](LICENSE).
