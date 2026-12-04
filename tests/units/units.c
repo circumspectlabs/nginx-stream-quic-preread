@@ -405,6 +405,52 @@ u7_add_chunk(void) {
 		"a chunk filling the buffer is accepted");
 }
 
+/*
+ * U8: an Encrypted Client Hello (ECH): the real server name is
+ * sealed inside the encrypted inner hello; the outer hello carries
+ * the encrypted_client_hello extension and no server_name.  The
+ * module must decrypt the Initial, walk the extensions, skip the
+ * unknown one and finish with an empty SNI.
+ *
+ * The fixture is a genuine, decryptable QUIC v1 Initial built by
+ * tests/tools/mk_ech_initial.c.  The hello_len and dcid checks are
+ * what distinguish "the ECH hello was parsed" from "the decryption
+ * silently failed": both leave the SNI empty, but only the former
+ * reassembles the ClientHello.
+ */
+static void
+u8_ech_clienthello(void) {
+	size_t len;
+	u_char *d;
+	ngx_stream_quic_preread_ctx_t *ctx;
+
+	printf ("U8: ECH client hello\n");
+
+	d = load_fixture ("ech-initial-1.bin", &len);
+	if (d == NULL) {
+		fails++;
+		printf ("  FAIL fixture ech-initial-1.bin is missing\n");
+		return;
+	}
+
+	ctx = fresh_ctx ();
+
+	check (len == 1200, "datagram is 1200 bytes");
+	check (ngx_stream_quic_preread_parse (ctx, d, d + len) == NGX_OK,
+		"parse returns NGX_OK in one shot");
+	check (ctx->hello_len == 181,
+		"the ECH ClientHello was decrypted and reassembled");
+	check (ctx->hello != NULL && ctx->hello[0] == 1,
+		"the payload starts with a client_hello");
+	check_str (&ctx->host, "", "SNI is empty");
+	check_str (&ctx->alpn, "", "ALPN is empty");
+	check_str (&ctx->version_str, "v1", "version");
+	check_str (&ctx->dcid, "6563683074657374", "dcid");
+	check (ctx->hello_done == 1, "hello_done is set");
+
+	free (d);
+}
+
 int main(void) {
 	u1_read_varint ();
 	u2_derive_keys ();
@@ -413,6 +459,7 @@ int main(void) {
 	u5_foreign_datagrams ();
 	u6_error_paths ();
 	u7_add_chunk ();
+	u8_ech_clienthello ();
 
 	printf ("\nunits: %d checks, %d failed\n", checks, fails);
 

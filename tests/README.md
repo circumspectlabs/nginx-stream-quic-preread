@@ -50,6 +50,7 @@ tests/e2e/env.sh                shared helpers: nginx start/stop, health check, 
 tests/e2e/01-sni-routing.sh     routing by SNI, by absence of SNI
 tests/e2e/02-log-variables.sh   the $quic_preread_* variables in the access log
 tests/e2e/03-raw-datagrams.sh   garbage and unknown-version datagrams
+tests/e2e/04-encrypted-client-hello.sh  an ECH ClientHello: SNI stays empty, nothing breaks
 tests/e2e/05-concurrency.sh     200 sessions/s for 30 s, all must be handled
 tests/e2e/06-memory.sh          memory counters + a valgrind leak check
 tests/e2e/memory-leak.conf      the minimal topology for the valgrind part
@@ -59,6 +60,7 @@ tests/units/stub/               stub ngx_config.h / ngx_core.h / ngx_stream.h
 tests/units/fixtures/           committed QUIC Initial datagrams (see below)
 tests/tools/capture.c           a UDP capture tool for regenerating the fixtures
 tests/tools/udp_load.c          a UDP load generator (fixed rate, one port per datagram)
+tests/tools/mk_ech_initial.c    a QUIC Initial generator carrying an ECH ClientHello
 ```
 
 ## The unit layer (`make test`)
@@ -79,6 +81,7 @@ directly callable. The run is milliseconds and fully deterministic.
 | U5 | datagrams peeked on the shared socket that belong to other clients (foreign DCID, wrong version) are ignored without corrupting the session context |
 | U6 | error paths: garbage, an unknown version, a version-negotiation packet |
 | U7 | the reassembly buffer: out-of-order chunks, overlaps, the size limit |
+| U8 | an ECH ClientHello: the Initial is decrypted, the unknown `encrypted_client_hello` extension is skipped, SNI and ALPN stay empty, no crash |
 
 U3 exists for a reason: ngtcp2 (curl's QUIC stack) fragments the
 ClientHello into small CRYPTO frames and emits them out of stream
@@ -95,6 +98,7 @@ Committed binaries, never regenerated at test time:
 | --- | --- |
 | `curl-initial-1.bin` | the first Initial datagram of `curl --http3-only -sk --resolve foo.test:443:127.0.0.1 https://foo.test/`, captured with `tests/tools/capture.c` |
 | `quic-initial-1.bin`, `quic-initial-2.bin` | the two datagrams of a ClientHello split across datagrams, captured from an HTTP/3 client that splits (SNI `foo.test`, ALPN `h3`, DCID `2c2932eecf25e878`) |
+| `ech-initial-1.bin` | built deterministically by `tests/tools/mk_ech_initial.c` — the same command regenerates it byte for byte |
 
 To recapture, run `tests/tools/capture.c` on the client port with
 nothing else bound there — QUIC clients send their Initial flight
@@ -139,7 +143,35 @@ Things worth knowing when writing a new case:
   into `tests/e2e/certs/`; the runtime state (logs, pid) lives in
   `tests/e2e/_work/`. Both directories are gitignored.
 
-## The load and memory tests (05–06)
+## The ECH, load and memory tests (04–06)
+
+- **04** sends an Encrypted Client Hello.  There is no real ECH
+  client in the test environment (the HTTP/3 curl is built with
+  quictls, which has no ECH), but the client is not the interesting
+  part: `tests/tools/mk_ech_initial.c` builds a genuine, decryptable
+  QUIC v1 Initial — initial keys from the DCID, AES-128-GCM payload,
+  header protection, all per RFC 9001 — whose CRYPTO stream carries
+  an ECH outer ClientHello: the `encrypted_client_hello` extension
+  (0xfe0d) with an opaque payload, and no server_name, since with ECH
+  the real name is sealed inside the encrypted inner hello.  The
+  module must decrypt the Initial, walk the extensions, skip the
+  unknown one and finish with an empty `$quic_preread_server_name`
+  while the version and both connection IDs stay visible — and the
+  listener must keep working afterwards.
+
+  The datagram is fully deterministic, so the same tool command
+  regenerates the unit fixture `ech-initial-1.bin`, and unit U8 is
+  what proves the module really decrypts it: an empty SNI alone
+  cannot distinguish "the ECH hello was parsed" from "the decryption
+  silently failed", but a reassembled 181-byte ClientHello can.
+
+  In the log, the SNI of such a session shows up found-but-empty —
+  `sni=`, not `sni=-` — exactly like ssl_preread logs a ClientHello
+  without SNI, and unlike a datagram the module declines (test 03
+  logs `-`).  One nuance: real ECH deployments may put the public
+  name of the ECH configuration into the outer SNI; such a public
+  name would be extracted.  This case has no SNI in the outer hello
+  at all.
 
 - **05** pushes 200 datagrams/s for 30 s with
   `tests/tools/udp_load.c`: every datagram is sent from its own

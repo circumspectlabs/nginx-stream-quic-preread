@@ -159,6 +159,11 @@ case, the HTTP/3 curl build — is documented in
   Datagrams with other versions are recognized, their version, DCID
   and SCID are exposed, but no SNI can be extracted; they are routed
   by the default branch.
+- Encrypted Client Hello (ECH): the real server name is sealed inside
+  the encrypted inner ClientHello, so the module cannot extract it —
+  an ECH connection has an empty `$quic_preread_server_name` and falls
+  to the default branch. If a deployment carries the ECH public name
+  in the outer SNI, that public name is what the module reports.
 - The ClientHello is reassembled only while the session is in the
   preread phase, bounded by `preread_timeout` (30 seconds by default).
   On timeout the session is closed, as with any preread timeout, so a
