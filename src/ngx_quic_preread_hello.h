@@ -21,6 +21,8 @@ typedef struct {
 int qpr_collect(uint8_t *crypto, uint8_t *seen, size_t limit,
     size_t *contiguous, uint64_t offset, const uint8_t *data, size_t len);
 
+/* OK once complete SNI and ALPN are available, or a full hello with SNI.
+ * Only complete, validated routing extensions are published. */
 int qpr_parse_hello(const uint8_t *data, size_t len, size_t limit,
     qpr_hello_t *out);
 

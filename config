@@ -1,7 +1,7 @@
 ngx_addon_name=ngx_stream_quic_preread_module
 
-# Nginx configure runs in its own source root. Optionally verify the
-# caller-supplied source root, to avoid mixing private QUIC ABIs.
+# Nginx configure runs in its own source root. An optional caller-supplied
+# root is a check, not an alternative source tree (private ABI must match).
 if [ -n "${NGINX_SRC_ROOT:-}" ]; then
     qpr_src_root=$(cd "$NGINX_SRC_ROOT" && pwd -P) || exit 1
     if [ "$qpr_src_root" != "$(pwd -P)" ]; then
@@ -18,24 +18,93 @@ case "$STREAM:$ngx_module_link" in
         ;;
 esac
 
-if [ "$HTTP_V3" != YES ]; then
-    echo "quic_preread requires --with-http_v3_module in the build and target nginx" >&2
+# Diagnose incomplete source installations during configure, not as a
+# misleading unrelated ADDON_DEPS failure during parallel make.
+for qpr_file in config src/ngx_stream_quic_preread_module.c \
+    src/ngx_stream_quic_preread_module.h src/ngx_quic_preread_hello.c \
+    src/ngx_quic_preread_hello.h src/qpr_native.h src/qpr_native_transport.c \
+    src/qpr_native_protection.c; do
+    if [ ! -f "$ngx_addon_dir/$qpr_file" ]; then
+        echo "quic_preread: missing module source $ngx_addon_dir/$qpr_file" >&2
+        exit 1
+    fi
+done
+
+qpr_quic_dir=src/event/quic
+qpr_transport=$qpr_quic_dir/ngx_event_quic_transport.c
+qpr_protection=$qpr_quic_dir/ngx_event_quic_protection.c
+for qpr_file in "$qpr_transport" "$qpr_protection" \
+    "$qpr_quic_dir/ngx_event_quic.h" \
+    "$qpr_quic_dir/ngx_event_quic_connection.h"; do
+    if [ ! -f "$qpr_file" ]; then
+        echo "quic_preread: missing nginx native source $qpr_file" >&2
+        exit 1
+    fi
+done
+
+qpr_gen=${NGX_OBJS:-objs}/qpr_native
+mkdir -p "$qpr_gen" || exit 1
+
+# Native functions are defined on their own line in nginx's C style.
+# Prefix every such QUIC function (even static helpers) and the version
+# table, so our copies cannot interpose on the host's HTTP/3 functions.
+# Verify the required API before writing the header.
+qpr_names=$(sed -n 's/^\(ngx_quic_[a-zA-Z0-9_]*\)(.*/\1/p' \
+    "$qpr_transport" "$qpr_protection" | LC_ALL=C sort -u) || exit 1
+for qpr_name in ngx_quic_parse_packet ngx_quic_parse_frame \
+    ngx_quic_keys_set_initial_secret ngx_quic_decrypt ngx_quic_keys_cleanup; do
+    if ! printf '%s\n' "$qpr_names" | grep -Fxq "$qpr_name"; then
+        echo "quic_preread: unsupported native QUIC source: missing $qpr_name" >&2
+        exit 1
+    fi
+done
+{
+    printf '#ifndef QPR_NATIVE_NAMES_H\n#define QPR_NATIVE_NAMES_H\n'
+    for qpr_name in $qpr_names ngx_quic_versions; do
+        printf '#define %s qpr_native_%s\n' "$qpr_name" "$qpr_name"
+    done
+    printf '#endif\n'
+} > "$qpr_gen/qpr_native_names.h" || exit 1
+
+# The server-only key-update event handler references the live QUIC
+# connection engine (ngx_quic_close_connection). It is never needed by
+# Initial preread. Omit just that complete function, preserving everything
+# else. Match the nginx source style and fail closed on unexpected changes.
+if ! awk '
+    /^ngx_quic_keys_update\(/ {
+        if (previous != "void" || dropping || removed) { bad=1; exit 1 }
+        dropping=1; removed++; previous=""; pending=0; next
+    }
+    dropping {
+        if ($0 == "}") dropping=0
+        next
+    }
+    { if (pending) print previous; previous=$0; pending=1 }
+    END {
+        if (bad || dropping || removed != 1) exit 1
+        if (pending) print previous
+    }
+' "$qpr_protection" > "$qpr_gen/qpr_native_protection.inc"; then
+    rm -f "$qpr_gen/qpr_native_protection.inc"
+    echo "quic_preread: cannot isolate native QUIC protection; review nginx source changes" >&2
+    exit 1
+fi
+if grep -Eq 'ngx_quic_close_connection[[:space:]]*\(' "$qpr_gen/qpr_native_protection.inc"; then
+    echo "quic_preread: unexpected QUIC endpoint dependency in native protection" >&2
     exit 1
 fi
 
-if [ ! -f src/event/quic/ngx_event_quic_connection.h ]; then
-    echo "quic_preread: nginx native QUIC headers not found" >&2
-    exit 1
-fi
-
-# In dynamic mode, native QUIC and stream references are intentionally
-# resolved by nginx's loader. Do not copy/compile native QUIC sources into
-# the shared object, or link with --no-undefined/-z defs.
+# Normal nginx SSL build, but do not set USE_OPENSSL_QUIC or NGX_QUIC.
+# OPENSSL is understood by auto/module and uses the host's crypto library.
+# All native QUIC sources are compiled via uniquely named wrapper files.
 ngx_module_type=STREAM
 ngx_module_name=ngx_stream_quic_preread_module
 ngx_module_order=
-ngx_module_incs="$ngx_addon_dir src/event/quic"
-ngx_module_deps="$ngx_addon_dir/ngx_stream_quic_preread_module.h $ngx_addon_dir/ngx_quic_preread_hello.h"
-ngx_module_srcs="$ngx_addon_dir/ngx_stream_quic_preread_module.c $ngx_addon_dir/ngx_quic_preread_hello.c"
-ngx_module_libs=
+ngx_module_incs="$ngx_addon_dir $qpr_quic_dir $qpr_gen"
+ngx_module_deps="$ngx_addon_dir/src/ngx_stream_quic_preread_module.h $ngx_addon_dir/src/ngx_quic_preread_hello.h $ngx_addon_dir/src/qpr_native.h $qpr_gen/qpr_native_names.h $qpr_gen/qpr_native_protection.inc $qpr_transport $qpr_protection"
+for qpr_file in "$qpr_quic_dir"/*.h; do
+    ngx_module_deps="$ngx_module_deps $qpr_file"
+done
+ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_quic_preread_module.c $ngx_addon_dir/src/ngx_quic_preread_hello.c $ngx_addon_dir/src/qpr_native_transport.c $ngx_addon_dir/src/qpr_native_protection.c"
+ngx_module_libs=OPENSSL
 . auto/module
