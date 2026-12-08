@@ -3,7 +3,7 @@
 BUILD   ?= /root/build
 SRC     := $(BUILD)/src
 DEPS    := $(BUILD)/deps
-NGX     := $(SRC)/nginx-1.31.8
+NGX     := $(SRC)/nginx-1.31.10
 NGINX   := $(NGX)/objs/nginx
 MODULE  := $(NGX)/objs/ngx_stream_quic_preread_module.so
 CURL    := $(DEPS)/curl-http3/bin/curl
@@ -11,7 +11,7 @@ QUICTLS := $(DEPS)/quictls
 NGHTTP3 := $(DEPS)/nghttp3
 NGTCP2  := $(DEPS)/ngtcp2
 
-NGINX_VER   := 1.31.8
+NGINX_VER   := 1.31.10
 QUICTLS_TAG := openssl-3.3.0-quic1
 NGHTTP3_VER := 1.19.0
 NGTCP2_VER  := 1.26.0
@@ -84,19 +84,60 @@ curl-build: deps quictls nghttp3 ngtcp2
 	        --with-nghttp3=$(NGHTTP3) --disable-shared && \
 	    make -j$$(nproc) && make install; }
 
-## the shared module (and the matching nginx binary)
+## the shared module (and the matching nginx binary); the addon
+## sources are touched first, so nginx's dependency tracking always
+## sees their current state — it does not reliably track files
+## outside its own tree through the /data mount
 build: nginx
+	touch src/*.c src/*.h
 	$(MAKE) -C $(NGX) -j$$(nproc)
 	$(MAKE) -C $(NGX) modules
 	@echo "module: $(MODULE)"
 	@echo "nginx:  $(NGINX)"
 
-## unit tests
+## unit tests: tests.c aggregates the *.test.c suites; the module
+## sources are compiled against the stub nginx headers, with the
+## sanitizers on to catch out-of-bounds access in the malformed-input
+## cases; leak detection is off, since the contexts follow nginx pool
+## semantics and are freed with the session
+
 test:
-	cc -O2 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter \
-	    -I tests/units/stub -o tests/units/units tests/units/units.c -lcrypto
-	tests/units/units
+	cc -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter \
+	    -fsanitize=address,undefined \
+	    -I tests/units/stub -I src \
+	    -o tests/units/units \
+	    tests/units/tests.c tests/units/support.c tests/units/*.test.c \
+	    src/ngx_stream_quic_preread_module.c \
+	    src/ngx_stream_quic_preread_packet.c \
+	    src/ngx_stream_quic_preread_hello.c \
+	    src/ngx_stream_quic_preread_crypto.c \
+	    -lcrypto
+	ASAN_OPTIONS=detect_leaks=0 tests/units/units
 
 ## e2e tests
 e2e:
 	@for t in tests/e2e/[0-9]*.sh; do echo "----- $$t"; bash $$t || exit 1; done
+
+## fuzzing: coverage-guided with clang+libFuzzer when available, a
+## deterministic mutation harness with gcc otherwise; ASan and UBSan
+## in both builds.  The production module gains no dependency: the
+## harness lives in the test tree only.
+
+fuzz:
+	@if command -v clang >/dev/null 2>&1; then \
+	    clang -O1 -g -fsanitize=fuzzer,address,undefined \
+	        -I tests/units/stub -I src -o tests/fuzz/fuzz \
+	        tests/fuzz/fuzz.c \
+	        src/ngx_stream_quic_preread_hello.c \
+	        src/ngx_stream_quic_preread_crypto.c -lcrypto \
+	    && tests/fuzz/fuzz -max_total_time=45 -rss_limit_mb=4096 \
+	        tests/units/fixtures; \
+	else \
+	    echo "clang not found, running the deterministic harness"; \
+	    cc -O1 -g -fsanitize=address,undefined -DFUZZ_STANDALONE \
+	        -I tests/units/stub -I src -o tests/fuzz/fuzz \
+	        tests/fuzz/fuzz.c \
+	        src/ngx_stream_quic_preread_hello.c \
+	        src/ngx_stream_quic_preread_crypto.c -lcrypto \
+	    && tests/fuzz/fuzz; \
+	fi

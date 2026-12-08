@@ -29,17 +29,13 @@ body=$($CURL --http3-only -sk --resolve foo.test:443:127.0.0.1 https://foo.test/
 [ "$body" = "backend-foo" ] || die "foo.test went astray after the probes: '$body'"
 echo "  ok   routing works after the raw datagrams"
 
-# the garbage left all variables unset (not found prints as "-")
-grep -q 'v=- sni=- alpn=- dcid=- scid=-' "$WORK/logs/quic-access.log" \
+# both probes left all variables unset (not found prints as "-"):
+# the garbage is not QUIC, and the unknown version, never interpreted
+# with v1 salts or types, establishes no identity either
+empty=$(grep -c 'v=- sni=- alpn=- dcid=- scid=-' "$WORK/logs/quic-access.log")
+[ "$empty" -eq 2 ] \
     || { echo "--- access log:"; cat "$WORK/logs/quic-access.log"; \
-         die "the garbage datagram is missing from the log"; }
-echo "  ok   garbage left all variables unset"
-
-# the unknown version was recognized, but yielded no SNI
-grep -q 'v=1a2a2a2a sni= alpn= dcid=0102030405060708 scid=' \
-    "$WORK/logs/quic-access.log" \
-    || { echo "--- access log:"; cat "$WORK/logs/quic-access.log"; \
-         die "the unknown-version datagram is missing from the log"; }
-echo "  ok   unknown version recognized without SNI"
+         die "expected 2 all-empty log lines, found $empty"; }
+echo "  ok   garbage and unknown version left all variables unset"
 
 echo "03-raw-datagrams passed"

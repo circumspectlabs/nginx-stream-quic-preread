@@ -90,26 +90,63 @@ ngx_log_error(ngx_uint_t level, ngx_log_t *log, ngx_err_t err,
     va_end(ap);
 }
 
-/* memory */
+/* memory; every allocation records its size, so the tests and the
+ * fuzzer can assert that malformed input never triggers an
+ * allocation above the documented bounds, and every pointer lands
+ * in a ledger, so a caller that emulates pool destruction (the
+ * fuzzer) can free the whole pool the way nginx does */
+extern size_t qp_peak_alloc;
+
+#define NGX_POOL_LEDGER_MAX 65536
+extern void *qp_pool_ledger[NGX_POOL_LEDGER_MAX];
+extern size_t qp_pool_ledger_n;
+
 static inline void *
 ngx_palloc(ngx_pool_t *pool, size_t size)
 {
+    void *p;
+
     (void) pool;
-    return malloc(size);
+    if (size > qp_peak_alloc) {
+        qp_peak_alloc = size;
+    }
+    p = malloc(size);
+    if (p != NULL && qp_pool_ledger_n < NGX_POOL_LEDGER_MAX) {
+        qp_pool_ledger[qp_pool_ledger_n++] = p;
+    }
+    return p;
 }
 
 static inline void *
 ngx_pnalloc(ngx_pool_t *pool, size_t size)
 {
+    void *p;
+
     (void) pool;
-    return malloc(size);
+    if (size > qp_peak_alloc) {
+        qp_peak_alloc = size;
+    }
+    p = malloc(size);
+    if (p != NULL && qp_pool_ledger_n < NGX_POOL_LEDGER_MAX) {
+        qp_pool_ledger[qp_pool_ledger_n++] = p;
+    }
+    return p;
 }
 
 static inline void *
 ngx_pcalloc(ngx_pool_t *pool, size_t size)
 {
+    void *p;
+
     (void) pool;
-    return calloc(1, size);
+    if (size > qp_peak_alloc) {
+        qp_peak_alloc = size;
+    }
+    p = calloc(1, size);
+    if (p != NULL && qp_pool_ledger_n < NGX_POOL_LEDGER_MAX) {
+        qp_pool_ledger[qp_pool_ledger_n++] = p;
+    }
+    return p;
 }
 
 /* strings */

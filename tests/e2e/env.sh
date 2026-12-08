@@ -1,8 +1,8 @@
 # Shared helpers for the e2e scripts and tests/boot.sh.
 # Sourced, not executed.
 
-NGINX=${NGINX:-/root/build/src/nginx-1.31.8/objs/nginx}
-MODULE=${MODULE:-/root/build/src/nginx-1.31.8/objs/ngx_stream_quic_preread_module.so}
+NGINX=${NGINX:-/root/build/src/nginx-1.31.10/objs/nginx}
+MODULE=${MODULE:-/root/build/src/nginx-1.31.10/objs/ngx_stream_quic_preread_module.so}
 CURL=${CURL:-/root/build/deps/curl-http3/bin/curl}
 CONF=${CONF:-/data/tests/e2e/nginx.conf}
 WORK=${WORK:-/data/tests/e2e/_work}

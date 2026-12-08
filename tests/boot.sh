@@ -17,6 +17,7 @@ echo "nginx -t with the module"
 
 echo "boot"
 start_nginx
+trap stop_nginx EXIT
 wait_http
 
 echo "unboot"

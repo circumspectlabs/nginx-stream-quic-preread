@@ -9,3 +9,10 @@ objs/
 tests/units/units
 tests/e2e/_work/
 tests/e2e/certs/
+
+# fuzzing artifacts
+tests/fuzz/fuzz*
+crash-*
+leak-*
+oom-*
+timeout-*
