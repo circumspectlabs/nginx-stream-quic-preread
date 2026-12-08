@@ -1,354 +1,537 @@
-
-/*
- * Copyright (C) 2026 Andre Buryndin
- * All rights reserved.
- *
- * The QUIC preread module for nginx stream.
- *
- * The module works like ngx_stream_ssl_preread_module, but for QUIC
- * instead of TLS over TCP: on the first datagram of a UDP session it
- * parses the QUIC packet header, decrypts the QUIC v1 Initial packet
- * with the initial packet protection keys derived from the destination
- * connection ID (RFC 9001, section 5) and extracts the TLS ClientHello
- * carried in CRYPTO frames, making the SNI, ALPN, the QUIC version and
- * both connection IDs available as stream variables before the datagram
- * is passed to the upstream, unmodified.  The ClientHello is parsed
- * from CRYPTO frames that may be fragmented and out of stream order
- * within the datagram.  The preread completes on the first datagram:
- * waiting for a ClientHello split across datagrams cannot be combined
- * with transparent UDP forwarding in the stock preread architecture,
- * so such connections are routed by the default branch — see the
- * comment in the handler.  The QUIC connection itself is never
- * terminated, similar to how ssl_preread never terminates TLS.
+/* Native QUIC Initial preread for nginx stream UDP proxying.
+ * Target: nginx release-1.31.10, Linux, static or dynamic stream add-on; HTTP/3 build.
+ * No QUIC endpoint, no generated packets, no TLS termination.
  */
+#include "ngx_stream_quic_preread_module.h"
+#include "ngx_quic_preread_hello.h"
 
-#include "ngx_stream_quic_preread.h"
+#if !(NGX_QUIC)
+#error "quic preread requires nginx built with --with-http_v3_module"
+#endif
+
+#define QPR_MAX_DATAGRAM   65535
+#define QPR_MAX_PACKETS    128
+#define QPR_MAX_DATAGRAMS  64
 
 typedef struct {
-	ngx_flag_t enabled;
-} ngx_stream_quic_preread_srv_conf_t;
+    ngx_flag_t enabled;
+    size_t buffer_size;
+    ngx_msec_t timeout;
+} qpr_srv_conf_t;
 
-static ngx_int_t ngx_stream_quic_preread_handler(ngx_stream_session_t *s);
-static ngx_int_t ngx_stream_quic_preread_servername(ngx_stream_session_t *s,
-	ngx_str_t *servername);
-static ngx_int_t ngx_stream_quic_preread_variable(ngx_stream_session_t *s,
-	ngx_stream_variable_value_t *v, uintptr_t data);
-static ngx_int_t ngx_stream_quic_preread_add_variables(ngx_conf_t *cf);
-static void *ngx_stream_quic_preread_create_srv_conf(ngx_conf_t *cf);
-static char *ngx_stream_quic_preread_merge_srv_conf(ngx_conf_t *cf,
-	void *parent, void *child);
-static ngx_int_t ngx_stream_quic_preread_init(ngx_conf_t *cf);
+typedef struct {
+    ngx_quic_keys_t keys;
+    uint64_t largest_pn;
+    u_char *crypto;
+    u_char *seen;
+    size_t contiguous;
+    size_t limit;
+    size_t bytes;
+    ngx_uint_t datagrams;
+    ngx_uint_t packets;
+    uint32_t version;
+    u_char dcid[20], scid[20];
+    size_t dcid_len, scid_len;
+    unsigned keyed:1;
+} qpr_work_t;
 
-static ngx_command_t ngx_stream_quic_preread_commands[] = {
+typedef struct {
+    ngx_stream_session_t *session;
+    qpr_work_t *work;
+    ngx_event_t timer;
+    ngx_chain_t *extra;
+    ngx_chain_t **tail;
+    ngx_uint_t extra_count;
+    ngx_buf_t *first;
+    ngx_str_t server_name, version, alpn, dcid, scid;
+    unsigned complete:1;
+} qpr_ctx_t;
 
-	{ ngx_string ("quic_preread"),
-		NGX_STREAM_MAIN_CONF | NGX_STREAM_SRV_CONF | NGX_CONF_FLAG,
-		ngx_conf_set_flag_slot,
-		NGX_STREAM_SRV_CONF_OFFSET,
-		offsetof (ngx_stream_quic_preread_srv_conf_t, enabled),
-		NULL },
+/* nginx worker event callbacks execute serially; no pointers into these
+ * scratch buffers are retained beyond the current callback. */
+static u_char qpr_wire[QPR_MAX_DATAGRAM];
+static u_char qpr_plain[QPR_MAX_DATAGRAM];
+static ngx_stream_filter_pt qpr_next_filter;
 
-	ngx_null_command
+static ngx_int_t qpr_handler(ngx_stream_session_t *s);
+static void qpr_read(ngx_event_t *ev);
+static void qpr_timeout(ngx_event_t *ev);
+static void qpr_cleanup(void *data);
+static ngx_int_t qpr_filter(ngx_stream_session_t *s, ngx_chain_t *in,
+    ngx_uint_t from_upstream);
+static ngx_int_t qpr_add_variables(ngx_conf_t *cf);
+static ngx_int_t qpr_init(ngx_conf_t *cf);
+static ngx_int_t qpr_variable(ngx_stream_session_t *s,
+    ngx_stream_variable_value_t *v, uintptr_t data);
+static void *qpr_create_conf(ngx_conf_t *cf);
+static char *qpr_merge_conf(ngx_conf_t *cf, void *parent, void *child);
+
+static ngx_command_t qpr_commands[] = {
+    { ngx_string("quic_preread"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot, NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(qpr_srv_conf_t, enabled), NULL },
+    { ngx_string("quic_preread_buffer_size"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot, NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(qpr_srv_conf_t, buffer_size), NULL },
+    { ngx_string("quic_preread_timeout"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_msec_slot, NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(qpr_srv_conf_t, timeout), NULL },
+    ngx_null_command
 };
 
-static ngx_stream_module_t ngx_stream_quic_preread_module_ctx = {
-	ngx_stream_quic_preread_add_variables, /* preconfiguration */
-	ngx_stream_quic_preread_init, /* postconfiguration */
-
-	NULL, /* create main configuration */
-	NULL, /* init main configuration */
-
-	ngx_stream_quic_preread_create_srv_conf, /* create server configuration */
-	ngx_stream_quic_preread_merge_srv_conf /* merge server configuration */
+static ngx_stream_module_t qpr_module_ctx = {
+    qpr_add_variables, qpr_init, NULL, NULL, qpr_create_conf, qpr_merge_conf
 };
 
 ngx_module_t ngx_stream_quic_preread_module = {
-	NGX_MODULE_V1,
-	&ngx_stream_quic_preread_module_ctx, /* module context */
-	ngx_stream_quic_preread_commands, /* module directives */
-	NGX_STREAM_MODULE, /* module type */
-	NULL, /* init master */
-	NULL, /* init module */
-	NULL, /* init process */
-	NULL, /* init thread */
-	NULL, /* exit thread */
-	NULL, /* exit process */
-	NULL, /* exit master */
-	NGX_MODULE_V1_PADDING
+    NGX_MODULE_V1, &qpr_module_ctx, qpr_commands, NGX_STREAM_MODULE,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NGX_MODULE_V1_PADDING
 };
 
-static ngx_stream_variable_t ngx_stream_quic_preread_vars[] = {
-
-	{ ngx_string ("quic_preread_version"), NULL,
-		ngx_stream_quic_preread_variable, QP_VAR_VERSION, 0, 0 },
-
-	{ ngx_string ("quic_preread_server_name"), NULL,
-		ngx_stream_quic_preread_variable, QP_VAR_SNI, 0, 0 },
-
-	{ ngx_string ("quic_preread_alpn_protocols"), NULL,
-		ngx_stream_quic_preread_variable, QP_VAR_ALPN, 0, 0 },
-
-	{ ngx_string ("quic_preread_dcid"), NULL,
-		ngx_stream_quic_preread_variable, QP_VAR_DCID, 0, 0 },
-
-	{ ngx_string ("quic_preread_scid"), NULL,
-		ngx_stream_quic_preread_variable, QP_VAR_SCID, 0, 0 },
-
-	ngx_stream_null_variable
+static ngx_stream_variable_t qpr_variables[] = {
+    { ngx_string("quic_preread_server_name"), NULL, qpr_variable,
+      offsetof(qpr_ctx_t, server_name), NGX_STREAM_VAR_NOCACHEABLE, 0 },
+    { ngx_string("quic_preread_version"), NULL, qpr_variable,
+      offsetof(qpr_ctx_t, version), NGX_STREAM_VAR_NOCACHEABLE, 0 },
+    { ngx_string("quic_preread_alpn_protocols"), NULL, qpr_variable,
+      offsetof(qpr_ctx_t, alpn), NGX_STREAM_VAR_NOCACHEABLE, 0 },
+    { ngx_string("quic_preread_dcid"), NULL, qpr_variable,
+      offsetof(qpr_ctx_t, dcid), NGX_STREAM_VAR_NOCACHEABLE, 0 },
+    { ngx_string("quic_preread_scid"), NULL, qpr_variable,
+      offsetof(qpr_ctx_t, scid), NGX_STREAM_VAR_NOCACHEABLE, 0 },
+    { ngx_null_string, NULL, NULL, 0, 0, 0 }
 };
 
-static ngx_int_t
-ngx_stream_quic_preread_handler(ngx_stream_session_t *s) {
-	ngx_int_t rc;
-	ngx_connection_t *c;
-	ngx_stream_quic_preread_ctx_t *ctx;
-	ngx_stream_quic_preread_srv_conf_t *qscf;
+static void
+qpr_release_work(qpr_ctx_t *ctx)
+{
+    ngx_pool_t *pool = ctx->session->connection->pool;
+    qpr_work_t *w = ctx->work;
+    if (w == NULL) return;
+    ngx_quic_keys_cleanup(&w->keys);
+    if (w->crypto) (void) ngx_pfree(pool, w->crypto);
+    if (w->seen) (void) ngx_pfree(pool, w->seen);
+    ctx->work = NULL;
+    (void) ngx_pfree(pool, w);
+}
 
-	c = s->connection;
-
-	ngx_log_debug0 (NGX_LOG_DEBUG_STREAM, c->log, 0, "quic preread handler");
-
-	qscf = ngx_stream_get_module_srv_conf (s, ngx_stream_quic_preread_module);
-
-	if (!qscf->enabled) {
-		return NGX_DECLINED;
-	}
-
-	/* QUIC is carried over UDP; TCP connections are left to other
-	 * handlers, e.g. ssl_preread */
-	if (c->type != SOCK_DGRAM) {
-		return NGX_DECLINED;
-	}
-
-	if (c->buffer == NULL) {
-		return NGX_AGAIN;
-	}
-
-	ctx = ngx_stream_get_module_ctx (s, ngx_stream_quic_preread_module);
-
-	if (ctx == NULL) {
-		ctx = ngx_pcalloc (c->pool, sizeof (ngx_stream_quic_preread_ctx_t));
-		if (ctx == NULL) {
-			return NGX_ERROR;
-		}
-
-		ngx_stream_set_ctx (s, ctx, ngx_stream_quic_preread_module);
-
-		ctx->pool = c->pool;
-		ctx->log = c->log;
-
-		/* no packet processed yet; the next expected packet number
-		 * is zero */
-		ctx->largest_pn = (uint64_t) -1;
-	}
-
-	/*
-	 * The buffer is never consumed or modified here: the datagram is
-	 * later passed to the upstream by the proxy module, unchanged.
-	 * The walk covers the whole visible buffer; processing is
-	 * idempotent, so repeated views of the same datagram are
-	 * harmless on both preread paths of nginx.
-	 */
-
-	rc = ngx_stream_quic_preread_walk (ctx, c->buffer->pos, c->buffer->last);
-
-	if (rc == NGX_ERROR) {
-		return NGX_ERROR;
-	}
-
-	if (ctx->dcid_len == 0) {
-		/* not a datagram this module can say anything about: not
-		 * QUIC, or not a QUIC v1 Initial */
-		ngx_stream_set_ctx (s, NULL, ngx_stream_quic_preread_module);
-		return NGX_DECLINED;
-	}
-
-	/*
-	 * The preread always completes on this first datagram; the
-	 * module never asks for more.  Waiting for a ClientHello that
-	 * spans several datagrams cannot be combined with transparent
-	 * UDP proxying in the stock preread architecture:
-	 *
-	 * - where nginx peeks (Linux with EPOLLRDHUP, kqueue), the
-	 *   peeking preread clears the buffer as soon as the handler
-	 *   finishes.  For TCP that is harmless, the bytes stay in the
-	 *   socket and the proxy reads them again; for a UDP session
-	 *   the first datagram was consumed by recvmsg() at session
-	 *   creation and exists only in that buffer, so it would be
-	 *   discarded and an empty datagram forwarded instead
-	 *   (verified experimentally by tests/e2e/07);
-	 *
-	 * - where nginx receives into the buffer (select, poll, epoll
-	 *   without RDHUP), every datagram that arrives during the wait
-	 *   is appended to the buffer, and the proxy would forward the
-	 *   accumulated bytes as one datagram.
-	 *
-	 * Either way a datagram boundary would be lost, so the module
-	 * extracts what the first datagram carries — a ClientHello
-	 * complete in one datagram, as curl and the browsers send it —
-	 * and a split ClientHello leaves the server name empty and
-	 * routes by the default branch.  The connection itself is
-	 * always fully transparent: every datagram, first to last, is
-	 * forwarded upstream individually, byte-identical, in order.
-	 */
-
-	if (ngx_stream_quic_preread_result (ctx) == NGX_AGAIN) {
-		ngx_log_debug0 (NGX_LOG_DEBUG_STREAM, c->log, 0,
-			"quic preread: incomplete ClientHello, proceeding");
-	}
-
-	/* the datagram was recognized as QUIC, the SNI (if any) may
-	 * select a virtual server */
-	return ngx_stream_quic_preread_servername (s, &ctx->host);
+static void
+qpr_cleanup(void *data)
+{
+    qpr_ctx_t *ctx = data;
+    if (ctx->timer.timer_set) ngx_del_timer(&ctx->timer);
+    /* Pool destruction: release external crypto allocations, not pool blocks. */
+    if (ctx->work != NULL) {
+        ngx_quic_keys_cleanup(&ctx->work->keys);
+        ctx->work = NULL;
+    }
 }
 
 static ngx_int_t
-ngx_stream_quic_preread_servername(ngx_stream_session_t *s,
-	ngx_str_t *servername) {
-	ngx_int_t rc;
-	ngx_str_t host;
-	ngx_connection_t *c;
-	ngx_stream_core_srv_conf_t *cscf;
-
-	c = s->connection;
-
-	if (servername->len == 0) {
-		return NGX_OK;
-	}
-
-	host = *servername;
-
-	rc = ngx_stream_validate_host (&host, c->pool, 0);
-
-	if (rc == NGX_ERROR) {
-		return NGX_ERROR;
-	}
-
-	if (rc == NGX_DECLINED) {
-		return NGX_OK;
-	}
-
-	rc = ngx_stream_find_virtual_server (s, &host, &cscf);
-
-	if (rc == NGX_ERROR) {
-		return NGX_ERROR;
-	}
-
-	if (rc == NGX_DECLINED) {
-		return NGX_OK;
-	}
-
-	s->srv_conf = cscf->ctx->srv_conf;
-
-	ngx_set_connection_log (c, cscf->error_log);
-
-	return NGX_OK;
+qpr_hex(ngx_pool_t *pool, ngx_str_t *out, const u_char *p, size_t n)
+{
+    if (!n) {
+        ngx_str_null(out);
+        return NGX_OK;
+    }
+    out->data = ngx_pnalloc(pool, 2 * n);
+    if (out->data == NULL) return NGX_ERROR;
+    out->len = 2 * n;
+    (void) ngx_hex_dump(out->data, (u_char *) p, n);
+    return NGX_OK;
 }
 
 static ngx_int_t
-ngx_stream_quic_preread_variable(ngx_stream_session_t *s,
-	ngx_stream_variable_value_t *v, uintptr_t data) {
-	ngx_str_t *val;
-	ngx_stream_quic_preread_ctx_t *ctx;
+qpr_publish(qpr_ctx_t *ctx, const qpr_hello_t *hello)
+{
+    ngx_pool_t *pool = ctx->session->connection->pool;
+    qpr_work_t *w = ctx->work;
+    u_char *p, *start;
+    const uint8_t *a;
+    size_t i, n, left;
 
-	ctx = ngx_stream_get_module_ctx (s, ngx_stream_quic_preread_module);
+    ctx->server_name.data = ngx_pnalloc(pool, hello->sni_len);
+    if (ctx->server_name.data == NULL) return NGX_ERROR;
+    ctx->server_name.len = hello->sni_len;
+    for (i = 0; i < hello->sni_len; i++)
+        ctx->server_name.data[i] = ngx_tolower(hello->sni[i]);
 
-	if (ctx == NULL) {
-		v->not_found = 1;
-		return NGX_OK;
-	}
+    ctx->version.data = ngx_pnalloc(pool, 10);
+    if (ctx->version.data == NULL) return NGX_ERROR;
+    p = ngx_sprintf(ctx->version.data, "0x%08xD", w->version);
+    ctx->version.len = p - ctx->version.data;
+    if (qpr_hex(pool, &ctx->dcid, w->dcid, w->dcid_len) != NGX_OK
+        || qpr_hex(pool, &ctx->scid, w->scid, w->scid_len) != NGX_OK)
+        return NGX_ERROR;
 
-	switch (data) {
+    if (hello->alpn_len) {
+        start = ngx_pnalloc(pool, hello->alpn_len);
+        if (start == NULL) return NGX_ERROR;
+        p = start;
+        a = hello->alpn;
+        left = hello->alpn_len;
+        while (left) {
+            n = *a++;
+            if (p != start) *p++ = ',';
+            p = ngx_cpymem(p, a, n);
+            a += n;
+            left -= n + 1;
+        }
+        ctx->alpn.data = start;
+        ctx->alpn.len = p - start;
+    }
+    ctx->complete = 1;
+    qpr_release_work(ctx);
+    return NGX_OK;
+}
 
-	case QP_VAR_VERSION:
-		val = &ctx->version_str;
-		break;
+/* Collect authenticated Initial CRYPTO frames by absolute offset.
+ * Identical retransmissions are accepted; conflicting overlaps are rejected.
+ * All native frame types are walked before metadata can be published. */
+static ngx_int_t
+qpr_frames(qpr_work_t *w, ngx_quic_header_t *pkt)
+{
+    ngx_quic_frame_t frame;
+    ngx_buf_t b;
+    ngx_chain_t chain;
+    u_char *p, *end;
+    uint64_t offset, length;
+    ssize_t used;
 
-	case QP_VAR_SNI:
-		val = &ctx->host;
-		break;
-
-	case QP_VAR_ALPN:
-		val = &ctx->alpn;
-		break;
-
-	case QP_VAR_DCID:
-		val = &ctx->dcid;
-		break;
-
-	case QP_VAR_SCID:
-		val = &ctx->scid;
-		break;
-
-	default:
-		v->not_found = 1;
-		return NGX_OK;
-	}
-
-	v->valid = 1;
-	v->no_cacheable = 0;
-	v->not_found = 0;
-	v->len = val->len;
-	v->data = val->data;
-
-	return NGX_OK;
+    p = pkt->payload.data;
+    end = p + pkt->payload.len;
+    while (p < end) {
+        ngx_memzero(&frame, sizeof(frame));
+        ngx_memzero(&b, sizeof(b));
+        b.temporary = 1;
+        chain.buf = &b;
+        chain.next = NULL;
+        frame.data = &chain;
+        used = ngx_quic_parse_frame(pkt, p, end, &frame);
+        if (used <= 0 || (size_t) used > (size_t)(end - p))
+            return NGX_STREAM_BAD_REQUEST;
+        p += used;
+        if (frame.type != NGX_QUIC_FT_CRYPTO) continue;
+        offset = frame.u.crypto.offset;
+        length = frame.u.crypto.length;
+        if (length != (uint64_t)(b.last - b.pos)
+            || qpr_collect(w->crypto, w->seen, w->limit, &w->contiguous,
+                           offset, b.pos, (size_t)length) != 0)
+            return NGX_STREAM_BAD_REQUEST;
+    }
+    return NGX_OK;
 }
 
 static ngx_int_t
-ngx_stream_quic_preread_add_variables(ngx_conf_t *cf) {
-	ngx_stream_variable_t *var, *v;
+qpr_datagram(qpr_ctx_t *ctx, ngx_buf_t *original)
+{
+    ngx_connection_t *c = ctx->session->connection;
+    qpr_work_t *w = ctx->work;
+    ngx_quic_header_t pkt;
+    ngx_buf_t raw;
+    qpr_hello_t hello;
+    ngx_int_t rc;
+    u_char *p;
+    size_t n;
 
-	for (v = ngx_stream_quic_preread_vars; v->name.len; v++) {
-		var = ngx_stream_add_variable (cf, &v->name, v->flags);
-		if (var == NULL) {
-			return NGX_ERROR;
-		}
+    n = original->last - original->pos;
+    if (!n || n > w->limit - w->bytes || n > QPR_MAX_DATAGRAM
+        || w->datagrams >= QPR_MAX_DATAGRAMS)
+        return NGX_STREAM_BAD_REQUEST;
+    w->bytes += n;
+    w->datagrams++;
+    raw = *original; /* parser advances raw.pos, never the forwarding buffer */
+    p = raw.pos;
+    while (p < raw.last) {
+        if (++w->packets > QPR_MAX_PACKETS) return NGX_STREAM_BAD_REQUEST;
+        if (!ngx_quic_long_pkt(*p)) {
+            if (!w->keyed) return NGX_STREAM_BAD_REQUEST;
+            break; /* a short-header packet consumes the rest of the datagram */
+        }
+        ngx_memzero(&pkt, sizeof(pkt));
+        pkt.log = c->log;
+        pkt.raw = &raw;
+        pkt.data = p;
+        pkt.len = raw.last - p;
+        pkt.flags = *p;
+        pkt.first = (p == original->pos);
+        raw.pos = p + 1;
+        rc = ngx_quic_parse_packet(&pkt);
+        if (rc != NGX_OK) return NGX_STREAM_BAD_REQUEST;
+        if (!pkt.len || pkt.len > (size_t)(raw.last - p)
+            || raw.pos > p + pkt.len)
+            return NGX_STREAM_BAD_REQUEST;
+        p += pkt.len;
 
-		var->get_handler = v->get_handler;
-		var->data = v->data;
-	}
+        if (pkt.level != NGX_QUIC_ENCRYPTION_INITIAL) {
+            raw.pos = p;
+            continue; /* e.g. coalesced 0-RTT: relay but cannot inspect */
+        }
+        if (pkt.dcid.len < 8 || pkt.dcid.len > sizeof(w->dcid)
+            || pkt.scid.len > sizeof(w->scid))
+            return NGX_STREAM_BAD_REQUEST;
+        if (w->keyed) {
+            if (pkt.version != w->version || pkt.dcid.len != w->dcid_len
+                || pkt.scid.len != w->scid_len
+                || ngx_memcmp(pkt.dcid.data, w->dcid, w->dcid_len)
+                || ngx_memcmp(pkt.scid.data, w->scid, w->scid_len))
+                return NGX_STREAM_BAD_REQUEST;
+        } else {
+            if (ngx_quic_keys_set_initial_secret(&w->keys, &pkt.dcid, c->log)
+                != NGX_OK) return NGX_ERROR;
+            w->largest_pn = NGX_QUIC_UNSET_PN;
+        }
+        pkt.keys = &w->keys;
+        pkt.plaintext = qpr_plain;
+        rc = ngx_quic_decrypt(&pkt, &w->largest_pn);
+        raw.pos = p;
+        if (rc != NGX_OK) {
+            if (!w->keyed) {
+                ngx_quic_keys_cleanup(&w->keys);
+                ngx_memzero(&w->keys, sizeof(w->keys));
+            }
+            if (rc == NGX_DECLINED) continue;
+            return NGX_STREAM_BAD_REQUEST;
+        }
+        if (!w->keyed) {
+            w->version = pkt.version;
+            w->dcid_len = pkt.dcid.len;
+            w->scid_len = pkt.scid.len;
+            ngx_memcpy(w->dcid, pkt.dcid.data, w->dcid_len);
+            ngx_memcpy(w->scid, pkt.scid.data, w->scid_len);
+            w->keyed = 1;
+        }
+        rc = qpr_frames(w, &pkt);
+        if (rc != NGX_OK) return rc;
+    }
+    c->log->action = "prereading QUIC ClientHello";
+    rc = qpr_parse_hello(w->crypto, w->contiguous, w->limit, &hello);
+    if (rc == QPR_HELLO_BAD) return NGX_STREAM_BAD_REQUEST;
+    if (rc == QPR_HELLO_AGAIN)
+        return w->bytes == w->limit ? NGX_STREAM_BAD_REQUEST : NGX_AGAIN;
+    return qpr_publish(ctx, &hello);
+}
 
-	return NGX_OK;
+static ngx_int_t
+qpr_handler(ngx_stream_session_t *s)
+{
+    ngx_connection_t *c = s->connection;
+    qpr_srv_conf_t *conf;
+    qpr_ctx_t *ctx;
+    qpr_work_t *w;
+    ngx_pool_cleanup_t *cln;
+    ngx_int_t rc;
+
+    conf = ngx_stream_get_module_srv_conf(s, ngx_stream_quic_preread_module);
+    if (!conf->enabled || c->type != SOCK_DGRAM) return NGX_DECLINED;
+    ctx = ngx_stream_get_module_ctx(s, ngx_stream_quic_preread_module);
+    if (ctx != NULL) return ctx->complete ? NGX_DECLINED : NGX_DONE;
+    if (c->buffer == NULL) return NGX_STREAM_BAD_REQUEST;
+
+    ctx = ngx_pcalloc(c->pool, sizeof(*ctx));
+    if (ctx == NULL) return NGX_ERROR;
+    ctx->session = s;
+    ctx->first = c->buffer;
+    ctx->tail = &ctx->extra;
+    cln = ngx_pool_cleanup_add(c->pool, 0);
+    if (cln == NULL) return NGX_ERROR;
+    cln->handler = qpr_cleanup;
+    cln->data = ctx;
+    ngx_stream_set_ctx(s, ctx, ngx_stream_quic_preread_module);
+
+    w = ngx_pcalloc(c->pool, sizeof(*w));
+    if (w == NULL) return NGX_ERROR;
+    ctx->work = w;
+    /* Independently bound wire buffering and the CRYPTO window. */
+    w->limit = conf->buffer_size;
+    w->crypto = ngx_pnalloc(c->pool, w->limit);
+    w->seen = ngx_pcalloc(c->pool, w->limit);
+    if (w->crypto == NULL || w->seen == NULL) return NGX_ERROR;
+
+    rc = qpr_datagram(ctx, c->buffer);
+    if (rc == NGX_OK) return NGX_DECLINED;
+    if (rc != NGX_AGAIN) return rc;
+
+    /* NGX_AGAIN would enter stock TCP-style preread and might concatenate
+     * datagrams or MSG_PEEK on the shared listener. Own only this wait. */
+    ctx->timer.data = c;
+    ctx->timer.log = c->log;
+    ctx->timer.handler = qpr_timeout;
+    ngx_add_timer(&ctx->timer, conf->timeout);
+    c->read->handler = qpr_read;
+    return NGX_DONE;
+}
+
+static void
+qpr_read(ngx_event_t *ev)
+{
+    ngx_connection_t *c = ev->data;
+    ngx_stream_session_t *s = c->data;
+    qpr_ctx_t *ctx = ngx_stream_get_module_ctx(s, ngx_stream_quic_preread_module);
+    ngx_chain_t *cl;
+    ngx_buf_t *b;
+    ssize_t n;
+    ngx_int_t rc;
+
+    if (!ev->ready) return;
+    n = c->recv(c, qpr_wire, sizeof(qpr_wire));
+    if (n == NGX_AGAIN) return;
+    if (n <= 0) {
+        ngx_stream_finalize_session(s, NGX_STREAM_BAD_REQUEST);
+        return;
+    }
+    if ((size_t)n > ctx->work->limit - ctx->work->bytes
+        || ctx->work->datagrams >= QPR_MAX_DATAGRAMS) {
+        ngx_stream_finalize_session(s, NGX_STREAM_BAD_REQUEST);
+        return;
+    }
+    b = ngx_create_temp_buf(c->pool, (size_t)n);
+    cl = ngx_alloc_chain_link(c->pool);
+    if (b == NULL || cl == NULL) {
+        ngx_stream_finalize_session(s, NGX_STREAM_INTERNAL_SERVER_ERROR);
+        return;
+    }
+    b->last = ngx_cpymem(b->last, qpr_wire, (size_t)n);
+    b->flush = 1; /* one UDP datagram per buffer, not a byte stream */
+    cl->buf = b;
+    cl->next = NULL;
+    *ctx->tail = cl;
+    ctx->tail = &cl->next;
+    ctx->extra_count++;
+    s->received += n;
+
+    rc = qpr_datagram(ctx, b);
+    if (rc == NGX_AGAIN) return;
+    if (ctx->timer.timer_set) ngx_del_timer(&ctx->timer);
+    if (rc != NGX_OK) {
+        ngx_stream_finalize_session(s, rc == NGX_ERROR
+            ? NGX_STREAM_INTERNAL_SERVER_ERROR : (ngx_uint_t)rc);
+        return;
+    }
+    /* Re-enter the same preread phase; qpr_handler now declines and lets
+     * the remaining handlers and ordinary proxy content handler execute. */
+    ev->handler = ngx_stream_session_handler;
+    ngx_stream_core_run_phases(s);
+}
+
+static void
+qpr_timeout(ngx_event_t *ev)
+{
+    ngx_connection_t *c = ev->data;
+    ngx_stream_session_t *s = c->data;
+    ngx_log_error(NGX_LOG_INFO, ev->log, 0, "quic preread timed out");
+    ngx_stream_finalize_session(s, NGX_STREAM_BAD_REQUEST);
+}
+
+/* Stock stream proxy puts the first c->buffer at the head of upstream_out.
+ * Splice additional preread datagrams directly after that first buffer,
+ * before any data received while DNS/upstream setup was in progress.
+ * Native UDP send_chain honors each flush boundary. Proxy retains ownership
+ * of the resulting chain and accounts for its partial/nonblocking writes. */
+static ngx_int_t
+qpr_filter(ngx_stream_session_t *s, ngx_chain_t *in, ngx_uint_t from_upstream)
+{
+    qpr_ctx_t *ctx;
+    ngx_chain_t *cl;
+    if (!from_upstream) {
+        ctx = ngx_stream_get_module_ctx(s, ngx_stream_quic_preread_module);
+        if (ctx && ctx->complete && ctx->extra) {
+            if (in == NULL || in->buf->pos != ctx->first->pos
+                || s->upstream == NULL) {
+                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                              "quic preread: unexpected proxy output chain");
+                return NGX_ERROR;
+            }
+            for (cl = ctx->extra; cl; cl = cl->next)
+                cl->buf->tag = in->buf->tag;
+            *ctx->tail = in->next;
+            in->next = ctx->extra;
+            s->upstream->requests += ctx->extra_count;
+            ctx->extra = NULL;
+            ctx->tail = &ctx->extra;
+            ctx->extra_count = 0;
+        }
+    }
+    return qpr_next_filter(s, in, from_upstream);
+}
+
+static ngx_int_t
+qpr_variable(ngx_stream_session_t *s, ngx_stream_variable_value_t *v,
+    uintptr_t data)
+{
+    qpr_ctx_t *ctx = ngx_stream_get_module_ctx(s, ngx_stream_quic_preread_module);
+    ngx_str_t *str;
+    v->no_cacheable = 1;
+    if (ctx == NULL || !ctx->complete) {
+        v->not_found = 1;
+        v->valid = 0;
+        return NGX_OK;
+    }
+    str = (ngx_str_t *) ((u_char *)ctx + data);
+    v->data = str->data ? str->data : (u_char *)"";
+    v->len = str->len;
+    v->valid = 1;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+static ngx_int_t
+qpr_add_variables(ngx_conf_t *cf)
+{
+    ngx_stream_variable_t *v, *src;
+    for (src = qpr_variables; src->name.len; src++) {
+        v = ngx_stream_add_variable(cf, &src->name, src->flags);
+        if (v == NULL) return NGX_ERROR;
+        v->get_handler = src->get_handler;
+        v->data = src->data;
+    }
+    return NGX_OK;
+}
+
+static ngx_int_t
+qpr_init(ngx_conf_t *cf)
+{
+    ngx_stream_core_main_conf_t *cmcf;
+    ngx_stream_handler_pt *h;
+    cmcf = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
+    h = ngx_array_push(&cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers);
+    if (h == NULL) return NGX_ERROR;
+    *h = qpr_handler;
+    if (ngx_stream_top_filter == NULL) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "quic preread must follow stream write filter");
+        return NGX_ERROR;
+    }
+    qpr_next_filter = ngx_stream_top_filter;
+    ngx_stream_top_filter = qpr_filter;
+    return NGX_OK;
 }
 
 static void *
-ngx_stream_quic_preread_create_srv_conf(ngx_conf_t *cf) {
-	ngx_stream_quic_preread_srv_conf_t *conf;
-
-	conf = ngx_pcalloc (cf->pool, sizeof (ngx_stream_quic_preread_srv_conf_t));
-	if (conf == NULL) {
-		return NULL;
-	}
-
-	conf->enabled = NGX_CONF_UNSET;
-
-	return conf;
+qpr_create_conf(ngx_conf_t *cf)
+{
+    qpr_srv_conf_t *conf = ngx_pcalloc(cf->pool, sizeof(*conf));
+    if (conf == NULL) return NULL;
+    conf->enabled = NGX_CONF_UNSET;
+    conf->buffer_size = NGX_CONF_UNSET_SIZE;
+    conf->timeout = NGX_CONF_UNSET_MSEC;
+    return conf;
 }
 
 static char *
-ngx_stream_quic_preread_merge_srv_conf(ngx_conf_t *cf, void *parent,
-	void *child) {
-	ngx_stream_quic_preread_srv_conf_t *prev = parent;
-	ngx_stream_quic_preread_srv_conf_t *conf = child;
-
-	ngx_conf_merge_value (conf->enabled, prev->enabled, 0);
-
-	return NGX_CONF_OK;
-}
-
-static ngx_int_t
-ngx_stream_quic_preread_init(ngx_conf_t *cf) {
-	ngx_stream_handler_pt *h;
-	ngx_stream_core_main_conf_t *cmcf;
-
-	cmcf = ngx_stream_conf_get_module_main_conf (cf, ngx_stream_core_module);
-
-	h = ngx_array_push (&cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers);
-	if (h == NULL) {
-		return NGX_ERROR;
-	}
-
-	*h = ngx_stream_quic_preread_handler;
-
-	return NGX_OK;
+qpr_merge_conf(ngx_conf_t *cf, void *parent, void *child)
+{
+    qpr_srv_conf_t *prev = parent, *conf = child;
+    ngx_conf_merge_value(conf->enabled, prev->enabled, 0);
+    ngx_conf_merge_size_value(conf->buffer_size, prev->buffer_size, 16384);
+    ngx_conf_merge_msec_value(conf->timeout, prev->timeout, 30000);
+    if (conf->buffer_size < 1200) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "quic_preread_buffer_size must be at least 1200 bytes");
+        return NGX_CONF_ERROR;
+    }
+    return NGX_CONF_OK;
 }

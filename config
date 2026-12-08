@@ -1,20 +1,41 @@
-
 ngx_addon_name=ngx_stream_quic_preread_module
 
-if test -n "$ngx_module_link"; then
-    ngx_module_type=STREAM
-    ngx_module_name=ngx_stream_quic_preread_module
-    ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_quic_preread_module.c \
-                     $ngx_addon_dir/src/ngx_stream_quic_preread_packet.c \
-                     $ngx_addon_dir/src/ngx_stream_quic_preread_hello.c \
-                     $ngx_addon_dir/src/ngx_stream_quic_preread_crypto.c"
-    ngx_module_libs="-lcrypto"
-    . auto/module
-else
-    NGX_STREAM_MODULES="$NGX_STREAM_MODULES $ngx_addon_name"
-    NGX_ADDON_SRCS="$NGX_ADDON_SRCS $ngx_addon_dir/src/ngx_stream_quic_preread_module.c \
-                    $ngx_addon_dir/src/ngx_stream_quic_preread_packet.c \
-                    $ngx_addon_dir/src/ngx_stream_quic_preread_hello.c \
-                    $ngx_addon_dir/src/ngx_stream_quic_preread_crypto.c"
-    CORE_LIBS="$CORE_LIBS -lcrypto"
+# Nginx configure runs in its own source root. Optionally verify the
+# caller-supplied source root, to avoid mixing private QUIC ABIs.
+if [ -n "${NGINX_SRC_ROOT:-}" ]; then
+    qpr_src_root=$(cd "$NGINX_SRC_ROOT" && pwd -P) || exit 1
+    if [ "$qpr_src_root" != "$(pwd -P)" ]; then
+        echo "quic_preread: NGINX_SRC_ROOT must be the current nginx configure source tree" >&2
+        exit 1
+    fi
 fi
+
+case "$STREAM:$ngx_module_link" in
+    YES:ADDON|YES:YES|YES:DYNAMIC|DYNAMIC:DYNAMIC) ;;
+    *)
+        echo "quic_preread requires --with-stream (or --with-stream=dynamic for dynamic add-on)" >&2
+        exit 1
+        ;;
+esac
+
+if [ "$HTTP_V3" != YES ]; then
+    echo "quic_preread requires --with-http_v3_module in the build and target nginx" >&2
+    exit 1
+fi
+
+if [ ! -f src/event/quic/ngx_event_quic_connection.h ]; then
+    echo "quic_preread: nginx native QUIC headers not found" >&2
+    exit 1
+fi
+
+# In dynamic mode, native QUIC and stream references are intentionally
+# resolved by nginx's loader. Do not copy/compile native QUIC sources into
+# the shared object, or link with --no-undefined/-z defs.
+ngx_module_type=STREAM
+ngx_module_name=ngx_stream_quic_preread_module
+ngx_module_order=
+ngx_module_incs="$ngx_addon_dir src/event/quic"
+ngx_module_deps="$ngx_addon_dir/ngx_stream_quic_preread_module.h $ngx_addon_dir/ngx_quic_preread_hello.h"
+ngx_module_srcs="$ngx_addon_dir/ngx_stream_quic_preread_module.c $ngx_addon_dir/ngx_quic_preread_hello.c"
+ngx_module_libs=
+. auto/module
